@@ -63,6 +63,20 @@ The dashboard runs on port 3001 by default. To change it, set the `PORT` environ
 PORT=8080 npm start
 ```
 
+Settings can also live in a `.env` file beside `watcher.js` (git-ignored, `KEY=value` lines,
+Node 20.12 or newer). Variables already set in the environment win.
+
+### Running as a data service only
+
+If another dashboard reads this watcher's API and you no longer want the built-in page, set
+`UI_REDIRECT_URL`. The watcher keeps serving `/api/sessions`, `/api/sources` and
+`/api/session-index`, stops serving the page and `/api/open-folder`, and redirects `/` to that
+address so old bookmarks land in the right place. Unset it to bring the page back.
+
+```bash
+UI_REDIRECT_URL=https://dashboard.example.com/sessions npm start
+```
+
 ### Watching more than one machine or account
 
 `CLAUDE_PROJECT_DIRS` takes one or more Claude project directories, colon-separated.

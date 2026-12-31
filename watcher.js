@@ -4,6 +4,10 @@ const os = require('os');
 const express = require('express');
 const chokidar = require('chokidar');
 
+// Local settings: an optional, git-ignored `.env` beside this file (KEY=value lines).
+// Variables already set in the environment win, so this only fills gaps.
+try { process.loadEnvFile(path.join(__dirname, '.env')); } catch { /* no .env, or Node < 20.12 */ }
+
 // --- Pricing ---
 // USD per million tokens. Source: https://platform.claude.com/docs/en/about-claude/pricing (2026-10-10)
 // cacheWrite = 5-minute cache write rate; cacheRead = cache hit rate.
@@ -291,9 +295,29 @@ function processFile(filePath) {
 
 // --- Express Server ---
 const app = express();
-app.use(express.static(path.join(__dirname, 'public')));
 
-app.post('/api/open-folder', express.json(), (req, res) => {
+// UI_REDIRECT_URL retires the built-in page: the watcher then serves its JSON API only and
+// sends browsers that open it to the dashboard that shows these sessions instead.
+function parseRedirect(value) {
+  const raw = (value || '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.href;
+  } catch {}
+  console.warn(`Ignoring UI_REDIRECT_URL (not an http or https URL): ${raw}`);
+  return '';
+}
+const UI_REDIRECT_URL = parseRedirect(process.env.UI_REDIRECT_URL);
+
+if (UI_REDIRECT_URL) {
+  app.get(['/', '/index.html'], (req, res) => res.redirect(302, UI_REDIRECT_URL));
+} else {
+  app.use(express.static(path.join(__dirname, 'public')));
+}
+
+// Only the built-in page calls this, so it goes away with the page.
+if (!UI_REDIRECT_URL) app.post('/api/open-folder', express.json(), (req, res) => {
   const folder = req.body.path;
   if (!folder || typeof folder !== 'string') return res.status(400).json({ error: 'No path' });
   if (!fs.existsSync(folder)) return res.status(404).json({ error: 'Folder not found' });
@@ -459,7 +483,9 @@ const WATCH_DIRS = SOURCES.map(s => s.dir);
 const PORT = Number(process.env.PORT) || 3001;
 
 console.log(`Watching: ${SOURCES.map(s => `${s.label}=${s.dir}`).join(', ')}`);
-console.log(`Dashboard: http://localhost:${PORT}`);
+console.log(UI_REDIRECT_URL
+  ? `API only: http://localhost:${PORT}/api/sessions (page redirects to ${UI_REDIRECT_URL})`
+  : `Dashboard: http://localhost:${PORT}`);
 
 readSyncStamps();
 setInterval(readSyncStamps, 15_000);
