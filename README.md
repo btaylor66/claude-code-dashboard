@@ -104,6 +104,12 @@ that or when the sync is failing). Failures are also appended to `<dest>/../sync
 * * * * * /path/to/scripts/sync-remote-sessions.sh me@laptop /home/me/claude-sessions/laptop/projects
 ```
 
+A session can then show up in two watched folders. The Claude desktop app keeps its own copy of
+a session it drives over SSH (under `ssh-<session id>/`), so a mirrored Mac also holds sessions
+that ran on the machine it connected to. The watcher counts each line of a session once, and
+names the session's host from the real copy when it has one, or else from the folder listed
+first in `CLAUDE_PROJECT_DIRS`.
+
 ## Pricing
 
 Token costs are calculated using current Anthropic pricing. The pricing constants are in `watcher.js` — update them if pricing changes:
