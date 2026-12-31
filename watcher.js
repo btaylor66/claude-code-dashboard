@@ -42,6 +42,8 @@ function getPricing(model) {
 // --- Session State ---
 const sessions = new Map();
 const fileOffsets = new Map(); // path -> byte offset
+const seenEventIds = new Map(); // sessionId -> Set of event uuid, so a line present in two copies counts once
+const homeRanks = new Map(); // sessionId -> rank of the copy that named its host (lower wins)
 const seenMessageIds = new Map(); // sessionId -> Set of message.id
 
 function getOrCreateSession(sessionId) {
@@ -76,6 +78,7 @@ function getOrCreateSession(sessionId) {
       subagents: {}, // agentId -> { task, status, tokensOut, lastEventAt }
     });
     seenMessageIds.set(sessionId, new Map()); // messageId -> {in, out, cacheCreate, cacheRead}
+    seenEventIds.set(sessionId, new Set());
   }
   return sessions.get(sessionId);
 }
@@ -101,24 +104,58 @@ function extractActiveFiles(content) {
   return files;
 }
 
-function processEvent(event, projectHash, source) {
+// A session can have a copy in more than one watched place. The Claude desktop app keeps its own copy of
+// a session it drives over SSH, under `ssh-<session id>/`, so a Mac's synced folder holds sessions that
+// ran on another machine. Such a copy is a mirror: the same lines, sometimes fewer.
+const MIRROR_DIR = /^ssh-/;
+
+// Where a file sits: its project folder, and how strongly it says "the session ran here" (lower wins:
+// a real copy before a mirror, then the order of CLAUDE_PROJECT_DIRS).
+function describeCopy(filePath, source) {
+  const projectDir = source
+    ? path.relative(source.dir, filePath).split(path.sep)[0]
+    : path.basename(path.dirname(filePath));
+  const order = source ? SOURCES.indexOf(source) : SOURCES.length;
+  return { projectHash: projectDir, rank: (MIRROR_DIR.test(projectDir) ? 1000 : 0) + order };
+}
+
+// The best copy seen so far names the session's host and project folder, whatever order files are read in.
+function claimHome(session, copy, source) {
+  const held = homeRanks.get(session.sessionId);
+  if (held !== undefined && held <= copy.rank) return;
+  homeRanks.set(session.sessionId, copy.rank);
+  session.projectHash = copy.projectHash;
+  if (source) session.host = source.label;
+}
+
+function processEvent(event, copy, source) {
   if (!event || !event.sessionId) return;
   if (event.type === 'file-history-snapshot' || event.type === 'queue-operation' || event.type === 'last-prompt') return;
 
   const session = getOrCreateSession(event.sessionId);
+  claimHome(session, copy, source);
   // Bookkeeping lines carry no timestamp: the title and the Remote Control id are read before the skip below.
   if (event.type === 'custom-title' && typeof event.customTitle === 'string') session.title = event.customTitle;
   if (event.type === 'bridge-session' && typeof event.bridgeSessionId === 'string') session.remoteId = event.bridgeSessionId;
   if (!event.timestamp) return; // skip events without timestamps
   const ts = event.timestamp;
+  // A source's freshness counts every line it holds, also the ones another copy delivered first.
+  if (source && (!source.lastEventAt || ts > source.lastEventAt)) source.lastEventAt = ts;
 
-  if (!session.startedAt) session.startedAt = ts;
-  session.lastEventAt = ts;
-  session.lastEventType = event.type;
-  session.projectHash = projectHash;
-  if (source) {
-    session.host = source.label;
-    if (!source.lastEventAt || ts > source.lastEventAt) source.lastEventAt = ts;
+  // The same line from a second copy: already counted, and it must not move the session back in time.
+  if (event.uuid) {
+    const seenEvents = seenEventIds.get(event.sessionId);
+    if (seenEvents.has(event.uuid)) return;
+    seenEvents.add(event.uuid);
+  }
+
+  // Files are read in no particular order (a fork repeats its parent's lines, a subagent has its own file),
+  // so "latest" goes by timestamp, not by which line was read last.
+  const isLatest = !session.lastEventAt || ts >= session.lastEventAt;
+  if (!session.startedAt || ts < session.startedAt) session.startedAt = ts;
+  if (isLatest) {
+    session.lastEventAt = ts;
+    session.lastEventType = event.type;
   }
 
   if (event.cwd && !session.cwd) {
@@ -129,23 +166,23 @@ function processEvent(event, projectHash, source) {
   if (event.gitBranch && !session.gitBranch) {
     session.gitBranch = event.gitBranch;
   }
-  if (event.version) session.version = event.version;
+  if (event.version && isLatest) session.version = event.version;
   if (event.entrypoint && !session.entrypoint) session.entrypoint = event.entrypoint;
-  if (event.permissionMode) session.permissionMode = event.permissionMode;
+  if (event.permissionMode && isLatest) session.permissionMode = event.permissionMode;
 
   const msg = event.message || {};
   const content = msg.content;
   const contentTypes = Array.isArray(content)
     ? content.map(c => c.type)
     : (typeof content === 'string' ? ['text'] : []);
-  session.lastContentTypes = contentTypes;
+  if (isLatest) session.lastContentTypes = contentTypes;
 
   if (event.type === 'assistant' && msg.usage) {
     const msgId = msg.id;
     const usage = msg.usage;
     const seen = seenMessageIds.get(event.sessionId);
 
-    if (msg.model) session.model = msg.model;
+    if (msg.model && (isLatest || !session.model)) session.model = msg.model;
 
     // Track per-message-id usage, only count the delta
     const prev = seen.get(msgId) || { in: 0, out: 0, cacheCreate: 0, cacheRead: 0 };
@@ -268,8 +305,8 @@ function processFile(filePath) {
   const offset = fileOffsets.get(filePath) || 0;
   if (stat.size <= offset) return;
 
-  const projectHash = path.basename(path.dirname(filePath));
   const source = sourceForFile(filePath);
+  const copy = describeCopy(filePath, source);
   if (source) {
     const mtime = stat.mtime.toISOString();
     if (!source.lastFileChangeAt || mtime > source.lastFileChangeAt) source.lastFileChangeAt = mtime;
@@ -285,7 +322,7 @@ function processFile(filePath) {
       if (!line.trim()) continue;
       try {
         const event = JSON.parse(line);
-        processEvent(event, projectHash, source);
+        processEvent(event, copy, source);
       } catch (e) {
         // Skip malformed lines (partial writes)
       }
